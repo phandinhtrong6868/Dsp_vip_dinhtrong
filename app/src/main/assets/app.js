@@ -8,12 +8,53 @@ const EQM=[
 ];
 let S={mode:1,vol:65,mute:0,pre:0,loud:1,sweet:1,exc:35,cmp:40,bx:-15,by:15,wid:100,bal:0,eq:Array(15).fill(0),sub:45,xl:150,xh:150,slp:24,gb:0,gm:-2,muteB:0,muteM:0,invM:0,dL:0,dR:0,test:0,tfreq:150,p:0};
 let lnk=true, eqOpen=false, seeking=false, dragPad=false, ipLoaded=false;
+let libAll=[], libVis=[], libDirs=['Tất cả'], curDir='Tất cả', curUri='', libOpen=true;
 
 eqList.innerHTML = EQL.map((lb,i)=>`<div class="eqR"><div class="eqF">${lb}</div><button class="b sb" onclick="nEq(${i},-1)">−</button><input type="range" id="eq${i}" min="-24" max="24" step="1" value="0" oninput="sEq(${i},+this.value)"><button class="b sb" onclick="nEq(${i},1)">+</button><div class="eqV" id="ev${i}">0.0</div></div>`).join('');
 
 const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+const esc=s=>String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const s2f=v=>Math.round(40*Math.pow(100,v/1000)/5)*5;
 const f2s=f=>Math.round(1000*Math.log(Math.max(40,Math.min(4000,f))/40)/Math.log(100));
+
+function loadLib(){
+  try{
+    let r=JSON.parse(AndroidDSP.scanLib());
+    if(!r.perm){
+      libCnt.innerText='Chưa cấp quyền';
+      libDirsBox.innerHTML='';
+      libBox.innerHTML='<div style="text-align:center;padding:14px"><button class="b on" onclick="AndroidDSP.askAudioPerm()">Cấp quyền đọc nhạc trong máy</button></div>';
+      return;
+    }
+    libAll=r.items||[];
+    let s=new Set(['Tất cả']);
+    libAll.forEach(x=>{if(x.d)s.add(x.d)});
+    libDirs=Array.from(s);
+    if(!s.has(curDir)) curDir='Tất cả';
+    drawDirs(); drawLib();
+  }catch(e){}
+}
+function drawDirs(){
+  libDirsBox.innerHTML=libDirs.map((d,i)=>`<button class="b${d===curDir?' on':''}" style="white-space:nowrap;flex-shrink:0" onclick="selDir(${i})">${esc(d)}</button>`).join('');
+}
+function selDir(i){curDir=libDirs[i]||'Tất cả'; drawDirs(); drawLib()}
+function drawLib(){
+  let q=(qLib.value||'').trim().toLowerCase();
+  libVis=libAll.filter(x=>(curDir==='Tất cả'||x.d===curDir)&&(!q||x.n.toLowerCase().includes(q)||x.a.toLowerCase().includes(q)||x.d.toLowerCase().includes(q)));
+  libCnt.innerText=libVis.length+' bài';
+  if(!libVis.length){
+    libBox.innerHTML='<div style="text-align:center;color:#6d7b94;font-size:12px;padding:14px">Không có bài nhạc nào</div>';
+    return;
+  }
+  libBox.innerHTML=libVis.map((x,i)=>`<div class="sRow${x.uri===curUri?' act':''}" onclick="playLib(${i})"><div class="sInfo"><div class="sN">${esc(x.n)}</div><div class="sM">${esc(x.d)}${x.a?' • '+esc(x.a):''}</div></div><div class="sT">${fmt(x.t)}</div></div>`).join('');
+}
+function playLib(i){
+  if(!libVis[i])return;
+  curUri=libVis[i].uri;
+  AndroidDSP.playIds(libVis.map(x=>x.id).join(','), i);
+  drawLib();
+}
+function togLib(){libOpen=!libOpen; libWrap.style.display=libOpen?'block':'none'; bLibT.innerText=libOpen?'Thu gọn':'Mở danh sách'}
 
 function bqP(fc,dB,Q){if(Math.abs(dB)<.05)return[1,0,0,0,0];let A=Math.pow(10,dB/40),w=2*Math.PI*fc/SR,c=Math.cos(w),a=Math.sin(w)/(2*Q),a0=1+a/A;return[(1+a*A)/a0,(-2*c)/a0,(1-a*A)/a0,(-2*c)/a0,(1-a/A)/a0]}
 function bqLS(fc,dB){if(Math.abs(dB)<.05)return[1,0,0,0,0];let A=Math.pow(10,dB/40),w=2*Math.PI*fc/SR,c=Math.cos(w),a=Math.sin(w)*.70711,b=2*Math.sqrt(A)*a,a0=(A+1)+(A-1)*c+b;return[A*((A+1)-(A-1)*c+b)/a0,2*A*((A-1)-(A+1)*c)/a0,A*((A+1)-(A-1)*c-b)/a0,-2*((A-1)+(A+1)*c)/a0,((A+1)+(A-1)*c-b)/a0]}
@@ -128,6 +169,9 @@ function upLive(d){
   tName.innerText=d.trk; btnP.innerText=d.play?'⏸ Tạm dừng':'▶ Phát';
   tCur.innerText=fmt(d.cur); tTot.innerText=fmt(d.tot);
   if(!seeking && d.tot>0) sk.value=Math.floor(d.cur*1000/d.tot);
+  let nu=AndroidDSP.getCurUri();
+  if(nu!==curUri){curUri=nu; drawLib()}
 }
 syncAll();
+loadLib();
 setInterval(()=>{try{upLive(JSON.parse(AndroidDSP.getState()))}catch(e){}},500);
