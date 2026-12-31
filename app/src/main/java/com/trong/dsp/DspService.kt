@@ -32,12 +32,14 @@ class DspService : Service() {
         @Volatile var cmdLoadTrack = -1
         @Volatile var cmdSeekMs = -1L
         @Volatile var cmdPlay = false
+        @Volatile var currentUriStr = ""
 
-        fun setPlaylist(list: List<Pair<Uri, String>>) {
+        fun setPlaylist(list: List<Pair<Uri, String>>, startIdx: Int = 0) {
             synchronized(plLock) { playlist.clear(); playlist.addAll(list) }
             if (list.isNotEmpty()) {
+                val idx = startIdx.coerceIn(0, list.lastIndex)
                 DspEngine.testMode = 0
-                trackIdx = 0; cmdPlay = true; cmdLoadTrack = 0
+                trackIdx = idx; cmdPlay = true; cmdLoadTrack = idx
             }
         }
         fun togglePlay() {
@@ -119,7 +121,7 @@ class DspService : Service() {
         ctrlSock = DatagramSocket()
         val inL = FloatArray(256); val inR = FloatArray(256)
         val pktBuf = ByteArray(1028)
-        val txBuf = ByteArray(4096) // Gom 4 block = 4KB (~23ms) toi uu WiFi
+        val txBuf = ByteArray(4096)
         var txLen = 0
         var seq = 0
         var cachedIp = ""
@@ -185,7 +187,6 @@ class DspService : Service() {
         }
 
         while (running) {
-            // 1. Che do phat song Test (Sin / Pink Noise / Sweep)
             if (DspEngine.testMode > 0) {
                 DspEngine.isPlaying = false
                 closeTcp(false)
@@ -196,7 +197,6 @@ class DspService : Service() {
                 closeTcp(true); continue
             }
 
-            // 2. Cho nguoi dung bam Phat hoac chon bai
             var manualSwitch = false
             val curItem = synchronized(plLock) {
                 if (playlist.isEmpty()) null
@@ -216,9 +216,9 @@ class DspService : Service() {
             }
             if (manualSwitch) closeTcp(false)
 
-            // 3. Giai ma truc tiep tu bo nho va day qua TCP co dieu tiet tu dong
             val (item, totalTrks) = curItem
             val (uri, name) = item
+            currentUriStr = uri.toString()
             DspEngine.trackName = "[${trackIdx + 1}/$totalTrks] $name"
             DspEngine.curSec = 0; DspEngine.totSec = 0; DspEngine.isPlaying = true
 
