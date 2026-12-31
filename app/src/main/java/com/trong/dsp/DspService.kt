@@ -14,9 +14,12 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import org.json.JSONObject
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
@@ -55,9 +58,10 @@ class DspService : Service() {
     }
 
     @Volatile private var running = true
+    @Volatile private var activeSock: Socket? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var audioSock: DatagramSocket? = null
+    private var ctrlSock: DatagramSocket? = null
     private var pingSock: DatagramSocket? = null
 
     override fun onCreate() {
@@ -81,7 +85,7 @@ class DspService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, chId)
             .setContentTitle("Trong DSP đang chạy nền")
-            .setContentText("Phát nhạc & lọc phân tần UDP sang ESP32-S3")
+            .setContentText("Phát nhạc TCP siêu mượt sang ESP32-S3")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(pi).setOngoing(true).build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
@@ -112,73 +116,107 @@ class DspService : Service() {
 
     private fun runAudioLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        audioSock = DatagramSocket()
+        ctrlSock = DatagramSocket()
         val inL = FloatArray(256); val inR = FloatArray(256)
         val pktBuf = ByteArray(1028)
-        var seq = 0; var cachedIp = ""; var cachedAddr: InetAddress? = null
-        var nextNs = 0L
-        val pktDurNs = 5_804_989L // 256 / 44100 giay
-
-        fun resolveAddr(): InetAddress? {
-            val ip = DspEngine.espIp
-            if (ip != cachedIp || cachedAddr == null) {
-                cachedIp = ip
-                cachedAddr = try { InetAddress.getByName(ip) } catch (_: Exception) { null }
-            }
-            return cachedAddr
-        }
+        val txBuf = ByteArray(4096) // Gom 4 block = 4KB (~23ms) toi uu WiFi
+        var txLen = 0
+        var seq = 0
+        var cachedIp = ""
+        var tcpOut: OutputStream? = null
 
         fun sendClear() {
             try {
-                val a = resolveAddr() ?: return
-                audioSock?.send(DatagramPacket("CLR!".toByteArray(), 4, a, 8888))
+                val a = InetAddress.getByName(DspEngine.espIp)
+                ctrlSock?.send(DatagramPacket("CLR!".toByteArray(), 4, a, 8888))
             } catch (_: Exception) {}
+        }
+
+        fun closeTcp(sendClr: Boolean) {
+            txLen = 0
+            try { tcpOut?.close() } catch (_: Exception) {}
+            try { activeSock?.close() } catch (_: Exception) {}
+            tcpOut = null; activeSock = null
+            if (sendClr) sendClear()
+        }
+
+        fun ensureTcp(): OutputStream? {
+            val ip = DspEngine.espIp
+            if (ip != cachedIp) { closeTcp(false); cachedIp = ip }
+            tcpOut?.let { return it }
+            return try {
+                val s = Socket()
+                s.tcpNoDelay = true
+                s.sendBufferSize = 16384
+                s.connect(InetSocketAddress(ip, 8888), 1500)
+                activeSock = s
+                tcpOut = s.getOutputStream()
+                tcpOut
+            } catch (_: Exception) {
+                closeTcp(false)
+                null
+            }
+        }
+
+        fun flushPartial() {
+            if (txLen > 0) {
+                try { tcpOut?.write(txBuf, 0, txLen) } catch (_: Exception) {}
+                txLen = 0
+            }
         }
 
         fun sendBlock() {
             DspEngine.processBlock(inL, inR, pktBuf, seq++)
-            val now = System.nanoTime()
-            if (nextNs == 0L || now - nextNs > 250_000_000L) nextNs = now - 80_000_000L
-            val waitNs = nextNs - now
-            if (waitNs > 1_500_000L) {
-                try { Thread.sleep(waitNs / 1_000_000L, (waitNs % 1_000_000L).toInt()) } catch (_: Exception) {}
-            } else if (waitNs > 0L) {
-                while (System.nanoTime() < nextNs) { /* spin ngan */ }
+            System.arraycopy(pktBuf, 4, txBuf, txLen, 1024)
+            txLen += 1024
+            if (txLen < txBuf.size) return
+            txLen = 0
+            val out = ensureTcp()
+            if (out == null) {
+                try { Thread.sleep(50) } catch (_: Exception) {}
+                return
             }
-            nextNs += pktDurNs
             try {
-                val a = resolveAddr() ?: return
-                audioSock?.send(DatagramPacket(pktBuf, 1028, a, 8888))
-            } catch (_: Exception) {}
+                out.write(txBuf, 0, txBuf.size)
+            } catch (_: Exception) {
+                closeTcp(false)
+                try { Thread.sleep(50) } catch (_: Exception) {}
+            }
         }
 
         while (running) {
             // 1. Che do phat song Test (Sin / Pink Noise / Sweep)
             if (DspEngine.testMode > 0) {
                 DspEngine.isPlaying = false
-                nextNs = 0L; sendClear()
+                closeTcp(false)
                 while (running && DspEngine.testMode > 0) {
                     DspEngine.fillTestBlock(inL, inR)
                     sendBlock()
                 }
-                sendClear(); continue
+                closeTcp(true); continue
             }
 
             // 2. Cho nguoi dung bam Phat hoac chon bai
+            var manualSwitch = false
             val curItem = synchronized(plLock) {
                 if (playlist.isEmpty()) null
                 else {
-                    if (cmdLoadTrack >= 0) { trackIdx = cmdLoadTrack.coerceIn(0, playlist.lastIndex); cmdLoadTrack = -1 }
+                    if (cmdLoadTrack >= 0) {
+                        trackIdx = cmdLoadTrack.coerceIn(0, playlist.lastIndex)
+                        cmdLoadTrack = -1
+                        manualSwitch = true
+                    }
                     if (cmdPlay) playlist[trackIdx] to playlist.size else null
                 }
             }
             if (curItem == null) {
-                DspEngine.isPlaying = false
+                if (DspEngine.isPlaying) { DspEngine.isPlaying = false; closeTcp(true) }
                 try { Thread.sleep(30) } catch (_: Exception) {}
                 continue
             }
+            if (manualSwitch) closeTcp(false)
 
-            // 3. Giai ma truc tiep tu bo nho (khong ton RAM du file 1GB)
+            // 3. Giai ma truc tiep tu bo nho va day qua TCP co dieu tiet tu dong
             val (item, totalTrks) = curItem
             val (uri, name) = item
             DspEngine.trackName = "[${trackIdx + 1}/$totalTrks] $name"
@@ -208,15 +246,13 @@ class DspService : Service() {
                 }
 
                 var blkIdx = 0; var prevL = 0f; var prevR = 0f; var phase = 0.0
-                nextNs = 0L; sendClear()
 
                 fun feedShorts(sb: ShortBuffer) {
                     val step = inSr.toDouble() / DspEngine.SR
                     while (sb.hasRemaining() && running && DspEngine.testMode == 0 && cmdLoadTrack < 0) {
                         while (!cmdPlay && running && DspEngine.testMode == 0 && cmdLoadTrack < 0 && cmdSeekMs < 0) {
-                            DspEngine.isPlaying = false
+                            if (DspEngine.isPlaying) { DspEngine.isPlaying = false; closeTcp(true) }
                             try { Thread.sleep(25) } catch (_: Exception) {}
-                            nextNs = 0L
                         }
                         if (!running || DspEngine.testMode != 0 || cmdLoadTrack >= 0 || cmdSeekMs >= 0) return
                         DspEngine.isPlaying = true
@@ -245,12 +281,12 @@ class DspService : Service() {
                     while (running && DspEngine.testMode == 0 && cmdLoadTrack < 0) {
                         if (cmdSeekMs >= 0) {
                             ext.seekTo(cmdSeekMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                            cmdSeekMs = -1L; blkIdx = 0; nextNs = 0L; sendClear()
+                            cmdSeekMs = -1L; blkIdx = 0; closeTcp(false)
                         }
                         if (!cmdPlay) {
-                            if (DspEngine.isPlaying) { DspEngine.isPlaying = false; sendClear() }
+                            if (DspEngine.isPlaying) { DspEngine.isPlaying = false; closeTcp(true) }
                             try { Thread.sleep(25) } catch (_: Exception) {}
-                            nextNs = 0L; continue
+                            continue
                         }
                         raw.clear()
                         val sz = ext.readSampleData(raw, 0)
@@ -271,12 +307,12 @@ class DspService : Service() {
                         if (cmdSeekMs >= 0) {
                             ext.seekTo(cmdSeekMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                             codec.flush(); inEos = false; cmdSeekMs = -1L
-                            blkIdx = 0; nextNs = 0L; sendClear()
+                            blkIdx = 0; closeTcp(false)
                         }
                         if (!cmdPlay) {
-                            if (DspEngine.isPlaying) { DspEngine.isPlaying = false; sendClear() }
+                            if (DspEngine.isPlaying) { DspEngine.isPlaying = false; closeTcp(true) }
                             try { Thread.sleep(25) } catch (_: Exception) {}
-                            nextNs = 0L; continue
+                            continue
                         }
                         if (!inEos) {
                             val inIdx = codec.dequeueInputBuffer(5000)
@@ -319,6 +355,7 @@ class DspService : Service() {
             } catch (e: Exception) {
                 DspEngine.trackName = "Lỗi giải mã: ${e.message ?: "không rõ"}"
                 cmdPlay = false
+                closeTcp(true)
             } finally {
                 try { codec?.stop(); codec?.release() } catch (_: Exception) {}
                 try { ext?.release() } catch (_: Exception) {}
@@ -328,17 +365,18 @@ class DspService : Service() {
             if (finishedNaturally && running && DspEngine.testMode == 0 && cmdLoadTrack < 0) {
                 synchronized(plLock) {
                     if (playlist.size > 1) trackIdx = (trackIdx + 1) % playlist.size
-                    else { cmdPlay = false; DspEngine.isPlaying = false }
+                    else { flushPartial(); closeTcp(false); cmdPlay = false; DspEngine.isPlaying = false }
                 }
             }
         }
+        closeTcp(true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
         running = false
-        try { audioSock?.close(); pingSock?.close() } catch (_: Exception) {}
+        try { activeSock?.close(); ctrlSock?.close(); pingSock?.close() } catch (_: Exception) {}
         try { wakeLock?.release(); wifiLock?.release() } catch (_: Exception) {}
         super.onDestroy()
     }
